@@ -1,20 +1,49 @@
-import React, { useState, useRef } from "react";
-import { Upload, FileText, Check, AlertCircle, Loader2, Calendar, ShoppingBag, Percent, HeartPulse, Trash2, Plus } from "lucide-react";
+import React, { useState, useRef, useEffect } from "react";
+import { Upload, FileText, Check, AlertCircle, Loader2, Calendar, ShoppingBag, Percent, HeartPulse, Trash2, Plus, Cpu, Cloud, AlignLeft, Sparkles } from "lucide-react";
 import { Receipt, Product } from "../types";
 
 interface ReceiptUploaderProps {
   onReceiptAdded: (newReceipt: Receipt) => void;
 }
 
+type AIProvider = "gemini" | "lmstudio" | "openai" | "anthropic";
+
 export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps) {
   const [dragActive, setDragActive] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadingStep, setLoadingStep] = useState("");
   const [error, setError] = useState<string | null>(null);
-  
+  const [provider, setProvider] = useState<AIProvider>("gemini");
+  const [textContent, setTextContent] = useState("");
+  const [hasGeminiKey, setHasGeminiKey] = useState(true);
+  const [hasOpenaiKey, setHasOpenaiKey] = useState(false);
+  const [hasAnthropicKey, setHasAnthropicKey] = useState(false);
+
   // Scanned draft receipt to let user verify before commit
   const [draft, setDraft] = useState<Receipt | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  // Load server config
+  const loadConfig = () => {
+    fetch("/api/config")
+      .then((r) => r.json())
+      .then((cfg) => {
+        if (cfg.defaultProvider) setProvider(cfg.defaultProvider as AIProvider);
+        setHasGeminiKey(cfg.hasGeminiKey ?? true);
+        setHasOpenaiKey(cfg.hasOpenaiKey ?? false);
+        setHasAnthropicKey(cfg.hasAnthropicKey ?? false);
+      })
+      .catch(() => {});
+  };
+
+  useEffect(() => {
+    loadConfig();
+
+    // Listen to updates from settings modal
+    const handleUpdate = () => loadConfig();
+    window.addEventListener("settings-updated", handleUpdate);
+    return () => window.removeEventListener("settings-updated", handleUpdate);
+  }, []);
 
   const handleDrag = (e: React.DragEvent) => {
     e.preventDefault();
@@ -41,6 +70,7 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
     }
   };
 
+  // ── Vision-based analysis (Gemini, OpenAI, Anthropic) ──────────────────────
   const processFile = async (file: File) => {
     if (!file.type.startsWith("image/")) {
       setError("Apenas arquivos de imagem são suportados para escaneamento de cupom.");
@@ -51,10 +81,16 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
     setError(null);
     setDraft(null);
 
+    const providerNames: Record<string, string> = {
+      gemini: "Gemini",
+      openai: "OpenAI GPT",
+      anthropic: "Anthropic Claude"
+    };
+
     try {
       setLoadingStep("Lendo arquivo de imagem...");
       const reader = new FileReader();
-      
+
       const fileLoadPromise = new Promise<string>((resolve, reject) => {
         reader.onload = () => resolve(reader.result as string);
         reader.onerror = () => reject(new Error("Erro ao ler arquivo local."));
@@ -65,23 +101,22 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
       const base64Data = base64Url.split(",")[1];
       const mimeType = file.type;
 
-      setLoadingStep("Conectando com o Gemini 3.5-Flash...");
-      
+      setLoadingStep(`Conectando com ${providerNames[provider] || "IA"}...`);
+
       const response = await fetch("/api/analyze-receipt", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageBase64: base64Data, mimeType }),
+        body: JSON.stringify({ imageBase64: base64Data, mimeType, provider }),
       });
 
       if (!response.ok) {
         const errorData = await response.json().catch(() => ({}));
-        throw new Error(errorData.error || "Falha ao processar o comprovante no servidor.");
+        throw new Error(errorData.error || `Falha ao processar com ${providerNames[provider] || "a IA"}.`);
       }
 
       setLoadingStep("Mapeando dados nutricionais e calculando score...");
       const result = await response.json();
-      
-      // Ensure the receipt draft has a clean client-side dynamic id
+
       const uniqueId = `receipt-${Date.now()}`;
       setDraft({
         ...result,
@@ -93,14 +128,60 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
       });
     } catch (err: any) {
       console.error(err);
-      setError(err.message || "Erro inesperado ao escanear o cupom fiscal. Tente novamente ou use uma imagem mais legível.");
+      setError(err.message || "Erro inesperado ao analisar comprovante fiscal.");
     } finally {
       setLoading(false);
       setLoadingStep("");
     }
   };
 
-  // Modify draft items or headers
+  // ── Text-based analysis (LM Studio / Llama) ───────────────────────────────
+  const processTextWithLMStudio = async () => {
+    if (!textContent || textContent.trim().length < 10) {
+      setError("Cole ou digite o conteúdo do cupom fiscal no campo de texto acima.");
+      return;
+    }
+
+    setLoading(true);
+    setError(null);
+    setDraft(null);
+
+    try {
+      setLoadingStep("Enviando para o servidor local...");
+
+      const response = await fetch("/api/analyze-receipt", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ provider: "lmstudio", textContent }),
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.error || "Falha ao processar com LM Studio.");
+      }
+
+      setLoadingStep("Mapeando dados nutricionais e calculando score...");
+      const result = await response.json();
+
+      const uniqueId = `receipt-${Date.now()}`;
+      setDraft({
+        ...result,
+        id: uniqueId,
+        items: (result.items || []).map((item: any, idx: number) => ({
+          ...item,
+          id: `item-${uniqueId}-${idx}`
+        }))
+      });
+    } catch (err: any) {
+      console.error(err);
+      setError(err.message || "Erro ao conectar com LM Studio. Verifique se o servidor está rodando.");
+    } finally {
+      setLoading(false);
+      setLoadingStep("");
+    }
+  };
+
+  // ── Draft editing helpers ──────────────────────────────────────────────────
   const updateDraftField = (field: keyof Receipt, value: any) => {
     if (!draft) return;
     setDraft({ ...draft, [field]: value });
@@ -111,7 +192,6 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
     const updatedItems = draft.items.map(item => {
       if (item.id === itemId) {
         const updated = { ...item, [field]: value };
-        // If price or quantity changed, update the total of the item
         if (field === "price" || field === "quantity") {
           updated.total = Number((updated.price * updated.quantity).toFixed(2));
         }
@@ -119,26 +199,15 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
       }
       return item;
     });
-    
-    // Re-calculate receipt totals
     const totalAmount = Number(updatedItems.reduce((acc, curr) => acc + curr.total, 0).toFixed(2));
-    
-    setDraft({
-      ...draft,
-      items: updatedItems,
-      totalAmount
-    });
+    setDraft({ ...draft, items: updatedItems, totalAmount });
   };
 
   const deleteDraftItem = (itemId: string) => {
     if (!draft) return;
     const updatedItems = draft.items.filter(item => item.id !== itemId);
     const totalAmount = Number(updatedItems.reduce((acc, curr) => acc + curr.total, 0).toFixed(2));
-    setDraft({
-      ...draft,
-      items: updatedItems,
-      totalAmount
-    });
+    setDraft({ ...draft, items: updatedItems, totalAmount });
   };
 
   const addDraftItem = () => {
@@ -152,35 +221,29 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
       category: "Outros",
       isHealthy: true
     };
-    setDraft({
-      ...draft,
-      items: [...draft.items, newItem]
-    });
+    setDraft({ ...draft, items: [...draft.items, newItem] });
   };
 
   const saveDraft = () => {
     if (!draft) return;
-    
-    // Recalculate healthScore index based on healthiness of items vs prices
     const healthyTotal = draft.items.filter(i => i.isHealthy).reduce((sum, i) => sum + i.total, 0);
     const totalWithHealthDefined = draft.items.reduce((sum, i) => sum + i.total, 0);
-    
     let calculatedScore = draft.healthScore;
     if (totalWithHealthDefined > 0) {
       const healthyRatio = healthyTotal / totalWithHealthDefined;
       calculatedScore = Number((healthyRatio * 10).toFixed(1));
     }
-
     const finalReceipt: Receipt = {
       ...draft,
       healthScore: calculatedScore,
-      // Refine feedback slightly if edited
       healthFeedback: draft.healthFeedback || "Sua compra foi analisada com sucesso!"
     };
-
     onReceiptAdded(finalReceipt);
     setDraft(null);
+    setTextContent("");
   };
+
+  const isVisionProvider = provider === "gemini" || provider === "openai" || provider === "anthropic";
 
   return (
     <div id="receipt-uploader-card" className="bento-card">
@@ -188,12 +251,146 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
         <div>
           <span className="stat-label block">Novo Comprovante</span>
           <h2 id="uploader-title" className="text-sm font-extrabold text-slate-800 tracking-tight">Escanear Cupom Fiscal</h2>
-          <p className="text-[11px] text-slate-500 font-normal">Envie a foto ou arquivo do cupom de mercado para a IA extrair dados automaticamente</p>
+          <p className="text-[11px] text-slate-500 font-normal">Envie a foto do cupom ou cole o texto para a IA extrair dados automaticamente</p>
         </div>
       </div>
 
-      {/* Drag and Drop Zone */}
+      {/* ── AI Provider Selector ─────────────────────────────────────────── */}
       {!draft && !loading && (
+        <div id="ai-provider-selector" className="mb-5">
+          <span className="block text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-2">Provedor de IA para Análise</span>
+          
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-3">
+            {/* Gemini Button */}
+            <button
+              id="btn-provider-gemini"
+              type="button"
+              onClick={() => { setProvider("gemini"); setError(null); }}
+              className={`flex flex-col md:flex-row items-center gap-2.5 px-3 py-2.5 rounded-xl border-2 transition-all duration-200 text-left cursor-pointer
+                ${provider === "gemini"
+                  ? "border-emerald-500 bg-emerald-50 shadow-sm"
+                  : "border-slate-200 bg-white hover:border-emerald-300 hover:bg-slate-50"
+                }`}
+            >
+              <div className={`p-1.5 rounded-lg ${provider === "gemini" ? "bg-emerald-500 text-white" : "bg-slate-100 text-slate-400"}`}>
+                <Cloud className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className={`text-xs font-bold truncate ${provider === "gemini" ? "text-emerald-850" : "text-slate-600"}`}>
+                  Gemini
+                </p>
+                <p className="text-[9px] text-slate-400 truncate">Google Cloud</p>
+              </div>
+            </button>
+
+            {/* OpenAI Button */}
+            <button
+              id="btn-provider-openai"
+              type="button"
+              onClick={() => { setProvider("openai"); setError(null); }}
+              className={`flex flex-col md:flex-row items-center gap-2.5 px-3 py-2.5 rounded-xl border-2 transition-all duration-200 text-left cursor-pointer
+                ${provider === "openai"
+                  ? "border-emerald-500 bg-emerald-50 shadow-sm"
+                  : "border-slate-200 bg-white hover:border-emerald-300 hover:bg-slate-50"
+                }`}
+            >
+              <div className={`p-1.5 rounded-lg ${provider === "openai" ? "bg-emerald-500 text-white" : "bg-slate-100 text-slate-400"}`}>
+                <FileText className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className={`text-xs font-bold truncate ${provider === "openai" ? "text-emerald-800" : "text-slate-600"}`}>
+                  OpenAI
+                </p>
+                <p className="text-[9px] text-slate-400 truncate">GPT-4o Vision</p>
+              </div>
+            </button>
+
+            {/* Anthropic Button */}
+            <button
+              id="btn-provider-anthropic"
+              type="button"
+              onClick={() => { setProvider("anthropic"); setError(null); }}
+              className={`flex flex-col md:flex-row items-center gap-2.5 px-3 py-2.5 rounded-xl border-2 transition-all duration-200 text-left cursor-pointer
+                ${provider === "anthropic"
+                  ? "border-emerald-500 bg-emerald-50 shadow-sm"
+                  : "border-slate-200 bg-white hover:border-emerald-300 hover:bg-slate-50"
+                }`}
+            >
+              <div className={`p-1.5 rounded-lg ${provider === "anthropic" ? "bg-emerald-500 text-white" : "bg-slate-100 text-slate-400"}`}>
+                <Sparkles className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className={`text-xs font-bold truncate ${provider === "anthropic" ? "text-emerald-800" : "text-slate-600"}`}>
+                  Anthropic
+                </p>
+                <p className="text-[9px] text-slate-400 truncate">Claude Sonnet</p>
+              </div>
+            </button>
+
+            {/* LM Studio Button */}
+            <button
+              id="btn-provider-lmstudio"
+              type="button"
+              onClick={() => { setProvider("lmstudio"); setError(null); }}
+              className={`flex flex-col md:flex-row items-center gap-2.5 px-3 py-2.5 rounded-xl border-2 transition-all duration-200 text-left cursor-pointer
+                ${provider === "lmstudio"
+                  ? "border-violet-500 bg-violet-50 shadow-sm"
+                  : "border-slate-200 bg-white hover:border-violet-300 hover:bg-slate-50"
+                }`}
+            >
+              <div className={`p-1.5 rounded-lg ${provider === "lmstudio" ? "bg-violet-500 text-white" : "bg-slate-100 text-slate-400"}`}>
+                <Cpu className="h-4 w-4" />
+              </div>
+              <div className="min-w-0 flex-1">
+                <p className={`text-xs font-bold truncate ${provider === "lmstudio" ? "text-violet-800" : "text-slate-600"}`}>
+                  LM Studio
+                </p>
+                <p className="text-[9px] text-slate-400 truncate">Local Server</p>
+              </div>
+            </button>
+          </div>
+
+          {/* Key warnings */}
+          {provider === "gemini" && !hasGeminiKey && (
+            <div className="mt-2.5 p-2.5 bg-amber-50 border border-amber-250 rounded-lg flex items-center gap-2 text-amber-800">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
+              <p className="text-[11px] font-medium">
+                Chave do <strong>Gemini</strong> não configurada. Clique em <strong>Configurações</strong> no topo para cadastrar.
+              </p>
+            </div>
+          )}
+
+          {provider === "openai" && !hasOpenaiKey && (
+            <div className="mt-2.5 p-2.5 bg-amber-50 border border-amber-250 rounded-lg flex items-center gap-2 text-amber-800">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
+              <p className="text-[11px] font-medium">
+                Chave da <strong>OpenAI</strong> não configurada. Clique em <strong>Configurações</strong> no topo para cadastrar.
+              </p>
+            </div>
+          )}
+
+          {provider === "anthropic" && !hasAnthropicKey && (
+            <div className="mt-2.5 p-2.5 bg-amber-50 border border-amber-250 rounded-lg flex items-center gap-2 text-amber-800">
+              <AlertCircle className="h-4 w-4 shrink-0 text-amber-500" />
+              <p className="text-[11px] font-medium">
+                Chave da <strong>Anthropic</strong> não configurada. Clique em <strong>Configurações</strong> no topo para cadastrar.
+              </p>
+            </div>
+          )}
+
+          {provider === "lmstudio" && (
+            <div className="mt-2.5 p-2.5 bg-violet-50 border border-violet-250 rounded-lg flex items-center gap-2 text-violet-800">
+              <Cpu className="h-4 w-4 shrink-0 text-violet-500" />
+              <p className="text-[11px] font-medium">
+                Cole o conteúdo de texto do seu cupom fiscal abaixo para análise local privada.
+              </p>
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* ── Drag and Drop Zone (Vision Providers) ─────────────────────────── */}
+      {isVisionProvider && !draft && !loading && (
         <div
           id="dropzone"
           onDragEnter={handleDrag}
@@ -201,9 +398,9 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
           onDragLeave={handleDrag}
           onDrop={handleDrop}
           onClick={() => fileInputRef.current?.click()}
-          className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all duration-200 
-            ${dragActive 
-              ? "border-emerald-500 bg-emerald-50/55" 
+          className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all duration-200
+            ${dragActive
+              ? "border-emerald-500 bg-emerald-50/55"
               : "border-slate-200 hover:border-emerald-500 hover:bg-slate-50/30"
             }`}
         >
@@ -226,29 +423,64 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
         </div>
       )}
 
-      {/* Loading Screen */}
+      {/* ── Text Input Zone (LM Studio / Local) ───────────────────────────── */}
+      {provider === "lmstudio" && !draft && !loading && (
+        <div id="lmstudio-text-zone" className="space-y-3">
+          <div>
+            <label className="flex items-center gap-2 text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-2">
+              <AlignLeft className="h-3.5 w-3.5" />
+              Texto do Cupom Fiscal
+            </label>
+            <textarea
+              id="cupom-text-input"
+              value={textContent}
+              onChange={(e) => setTextContent(e.target.value)}
+              rows={10}
+              placeholder={`Cole aqui o conteúdo do cupom fiscal...\n\nExemplo:\nPÃO DE AÇÚCAR\nData: 23/06/2026\n\nBANANA PRATA KG    1,5 kg   R$ 7,90   R$ 11,85\nFILE PEITO FRANGO  1 un     R$ 24,90  R$ 24,90\nREFRIG COCA ZERO   2 un     R$ 9,90   R$ 19,80\n\nTOTAL: R$ 56,55`}
+              className="w-full p-3 text-xs font-mono text-slate-700 bg-slate-50 border border-slate-200 rounded-xl
+                focus:outline-none focus:ring-2 focus:ring-violet-400 focus:border-violet-400
+                resize-y leading-relaxed placeholder:text-slate-300 placeholder:font-sans"
+            />
+          </div>
+          <button
+            id="btn-analyze-lmstudio"
+            type="button"
+            onClick={processTextWithLMStudio}
+            disabled={textContent.trim().length < 10}
+            className="w-full flex items-center justify-center gap-2 px-5 py-3 rounded-xl
+              bg-violet-600 text-white text-sm font-bold
+              hover:bg-violet-700 transition shadow-sm cursor-pointer
+              disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            <Cpu className="h-4 w-4" />
+            Analisar com LM Studio Local
+          </button>
+        </div>
+      )}
+
+      {/* ── Loading Screen ────────────────────────────────────────────────── */}
       {loading && (
         <div id="uploader-loader" className="flex flex-col items-center justify-center p-12 border border-dashed border-emerald-100 bg-emerald-50/10 rounded-xl space-y-4">
-          <Loader2 className="h-10 w-10 text-emerald-600 animate-spin" />
+          <Loader2 className={`h-10 w-10 animate-spin ${provider === "lmstudio" ? "text-violet-600" : "text-emerald-600"}`} />
           <div className="text-center">
             <p className="text-xs font-semibold text-slate-700">Analisando o Comprovante</p>
-            <p className="text-[11px] text-emerald-600 mt-1 font-semibold">{loadingStep}</p>
+            <p className={`text-[11px] font-semibold mt-1 ${provider === "lmstudio" ? "text-violet-600" : "text-emerald-600"}`}>{loadingStep}</p>
             <p className="text-[10px] text-slate-400 mt-4 max-w-sm mx-auto leading-relaxed">
-              Dica: O Gemini está lendo todos os preços, descontos, nomes e julgando o valor operacional de cada produto em paralelo.
+              O modelo está processando os dados do cupom. Aguarde alguns segundos...
             </p>
           </div>
         </div>
       )}
 
-      {/* Error Message */}
+      {/* ── Error Message ─────────────────────────────────────────────────── */}
       {error && (
         <div id="uploader-error" className="mt-4 p-4 bg-rose-50 border border-rose-100 rounded-xl flex items-start space-x-3 text-rose-800">
           <AlertCircle className="h-5 w-5 text-rose-500 shrink-0 mt-0.5" />
           <div>
             <p className="text-xs font-semibold">Erro ao processar comprovante</p>
             <p className="text-[11px] text-rose-600 mt-0.5 leading-relaxed">{error}</p>
-            <button 
-              onClick={() => setError(null)} 
+            <button
+              onClick={() => setError(null)}
               className="text-xs font-semibold text-rose-700 underline mt-2 hover:text-rose-900 block"
             >
               Tentar novamente
@@ -257,7 +489,7 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
         </div>
       )}
 
-      {/* Draft Review Area */}
+      {/* ── Draft Review Area ─────────────────────────────────────────────── */}
       {draft && (
         <div id="draft-review-container" className="mt-2 space-y-6 animate-fade-in">
           <div className="p-3 bg-emerald-50 border border-emerald-100 rounded-xl flex items-start space-x-3">
@@ -266,8 +498,8 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
               <h3 className="text-xs font-bold text-emerald-900">Cupom extraído com sucesso!</h3>
               <p className="text-[11px] text-emerald-700 mt-0.5">Revise as informações lidas pela IA antes de salvar em seu histórico.</p>
             </div>
-            <button 
-              onClick={() => setDraft(null)} 
+            <button
+              onClick={() => { setDraft(null); setTextContent(""); }}
               className="text-xs font-semibold text-slate-500 hover:text-rose-600 transition"
             >
               Cancelar
@@ -314,7 +546,7 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
               </div>
             </div>
             <div>
-              <label className="block text-[10px] font-bold text-slate-500 mb-1 uppercase tracking-wider font-semibold">Nota de Saúde Est.</label>
+              <label className="block text-[10px] font-bold text-slate-500 mb-1 uppercase tracking-wider">Nota de Saúde</label>
               <div className="relative">
                 <HeartPulse className="absolute left-3 top-2.5 h-4 w-4 text-slate-400" />
                 <input
@@ -330,7 +562,7 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
             </div>
           </div>
 
-          {/* Table of items */}
+          {/* Items Table */}
           <div className="space-y-3">
             <div className="flex items-center justify-between mb-2">
               <span className="stat-label">Itens Extraídos ({draft.items.length})</span>
@@ -410,9 +642,7 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
                           type="button"
                           onClick={() => updateDraftItem(item.id, "isHealthy", !item.isHealthy)}
                           className={`pill-green cursor-pointer block text-center w-full ${
-                            item.isHealthy
-                              ? ""
-                              : "!bg-red-50 !text-rose-600"
+                            item.isHealthy ? "" : "!bg-red-50 !text-rose-600"
                           }`}
                         >
                           {item.isHealthy ? "Saudável" : "Evitar"}
@@ -440,21 +670,23 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
               </table>
             </div>
 
-            {/* Overall totals summary */}
+            {/* Totals summary */}
             <div className="flex flex-col md:flex-row md:items-center md:justify-between p-4 bg-[#F8FAFC] border border-slate-200 rounded-xl gap-2 font-semibold text-slate-700 text-xs">
               <div>
                 Total Geral Calculado: <span className="text-sm font-bold text-slate-900 font-mono">R$ {draft.totalAmount.toFixed(2)}</span>
               </div>
               <div className="text-slate-500 font-medium text-[11px] max-w-xl">
-                O score final de saúde será recalculado com base nas classificações de alimentos saudáveis/não saudáveis.
+                O score final de saúde será recalculado com base nas classificações de itens saudáveis/não saudáveis.
               </div>
             </div>
           </div>
 
-          {/* Feedback from AI section */}
+          {/* AI Feedback */}
           {draft.healthFeedback && (
             <div className="bg-[#F8FAFC] border border-slate-200 rounded-xl p-4">
-              <span className="stat-label block">Avaliação Nutricional da IA (Gemini)</span>
+              <span className="stat-label block">
+                Avaliação Nutricional da IA ({provider === "lmstudio" ? "LM Studio Local" : "Gemini"})
+              </span>
               <textarea
                 value={draft.healthFeedback}
                 onChange={(e) => updateDraftField("healthFeedback", e.target.value)}
@@ -467,7 +699,7 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
           {/* Submit Actions */}
           <div className="flex items-center justify-end space-x-3 pt-2">
             <button
-              onClick={() => setDraft(null)}
+              onClick={() => { setDraft(null); setTextContent(""); }}
               className="px-5 py-2.5 rounded-xl border border-slate-200 text-sm font-semibold text-slate-600 hover:bg-slate-50 hover:text-slate-800 transition"
             >
               Descartar

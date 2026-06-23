@@ -10,7 +10,9 @@ import {
   RefreshCw,
   Sparkles,
   Info,
-  DollarSign
+  DollarSign,
+  Settings,
+  Trash2
 } from "lucide-react";
 import { Receipt, DBState, ShoppingListItem } from "./types";
 import ReceiptUploader from "./components/ReceiptUploader";
@@ -18,12 +20,14 @@ import HealthOverview from "./components/HealthOverview";
 import SavingsHub from "./components/SavingsHub";
 import RecipesPanel from "./components/RecipesPanel";
 import ShoppingListPanel from "./components/ShoppingListPanel";
+import SettingsModal from "./components/SettingsModal";
 
 export default function App() {
   const [activeTab, setActiveTab] = useState<"uploader" | "health" | "savings" | "recipes" | "shopping">("uploader");
   const [db, setDb] = useState<DBState>({ receipts: [], shoppingList: [] });
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [showSettings, setShowSettings] = useState(false);
 
   // Load backend state on mount
   useEffect(() => {
@@ -63,6 +67,13 @@ export default function App() {
   // State modifiers
   const handleReceiptAdded = (newReceipt: Receipt) => {
     const updatedReceipts = [newReceipt, ...db.receipts];
+    const updatedDb = { ...db, receipts: updatedReceipts };
+    syncWithServer(updatedDb);
+  };
+
+  const handleDeleteReceipt = (id: string) => {
+    if (!window.confirm("Deseja realmente excluir este cupom do histórico?")) return;
+    const updatedReceipts = db.receipts.filter(r => r.id !== id);
     const updatedDb = { ...db, receipts: updatedReceipts };
     syncWithServer(updatedDb);
   };
@@ -140,6 +151,17 @@ export default function App() {
                 <Calendar className="h-3.5 w-3.5 text-slate-400" />
                 <span>Atual: 23/06/2026</span>
               </span>
+              
+              <button
+                type="button"
+                onClick={() => setShowSettings(true)}
+                title="Configurações de chaves e provedores de IA"
+                className="flex items-center space-x-1 text-xs text-slate-500 hover:text-emerald-700 bg-slate-100/60 p-2 rounded-lg hover:bg-emerald-50 transition border border-transparent hover:border-emerald-100/40"
+              >
+                <Settings className="h-3.5 w-3.5 text-slate-400" />
+                <span className="hidden md:inline text-[11px] font-semibold">Configurações</span>
+              </button>
+
               <button
                 type="button"
                 onClick={handleResetDatabase}
@@ -285,6 +307,16 @@ export default function App() {
                                 </span>
                               )}
                             </div>
+
+                            {/* Delete Button */}
+                            <button
+                              type="button"
+                              onClick={() => handleDeleteReceipt(receipt.id)}
+                              title="Excluir cupom do histórico"
+                              className="text-slate-400 hover:text-rose-600 hover:bg-rose-50/70 p-2 rounded-xl transition cursor-pointer"
+                            >
+                              <Trash2 className="h-4.5 w-4.5" />
+                            </button>
                           </div>
                         </div>
 
@@ -371,6 +403,7 @@ export default function App() {
         </div>
       </footer>
 
+      <SettingsModal isOpen={showSettings} onClose={() => setShowSettings(false)} />
     </div>
   );
 }

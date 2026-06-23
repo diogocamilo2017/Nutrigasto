@@ -6,3 +6,9 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local database files
+nutrigasto.db
+nutrigasto.db-shm
+nutrigasto.db-wal
+db.json
