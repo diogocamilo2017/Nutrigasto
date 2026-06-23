@@ -1,0 +1,8 @@
+{
+  "name": "Análise de Gastos de Supermercado",
+  "description": "Sistema completo para analisar comprovantes de compras de supermercado, acompanhar gastos mensais, categorizar itens, fornecer notas de saúde, sugerir receitas e trocas econômicas e saudáveis.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
