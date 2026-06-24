@@ -403,7 +403,7 @@ Retorne EXCLUSIVAMENTE o objeto JSON correspondente (sem markdown, sem blocos de
 // ─────────────────────────────────────────────
 //  Gemini — Vision analysis
 // ─────────────────────────────────────────────
-async function analyzeWithGemini(imageBase64: string, mimeType: string): Promise<any> {
+async function analyzeWithGemini(images: Array<{ imageBase64: string; mimeType: string }>): Promise<any> {
   const settings = getAllSettings();
   const apiKey = settings.gemini_key || process.env.GEMINI_API_KEY;
   if (!apiKey || apiKey === "SUA_CHAVE_GEMINI_AQUI") {
@@ -417,13 +417,13 @@ async function analyzeWithGemini(imageBase64: string, mimeType: string): Promise
     httpOptions: { headers: { "User-Agent": "aistudio-build" } }
   });
 
-  const imagePart = {
-    inlineData: { mimeType: mimeType || "image/jpeg", data: imageBase64 }
-  };
+  const imageParts = images.map(img => ({
+    inlineData: { mimeType: img.mimeType || "image/jpeg", data: img.imageBase64 }
+  }));
 
   const today = new Date().toISOString().split("T")[0];
 
-  const promptString = `Analise este comprovante fiscal de supermercado (imagem) e extraia de forma estruturada os dados em formato JSON em português do Brasil.
+  const promptString = `Analise este comprovante fiscal de supermercado (imagem) e extraia de forma estruturada os dados em formato JSON em português do Brasil. Se o cupom estiver dividido em múltiplas imagens, consolide todos os itens encontrados em uma única lista sem duplicar itens que sejam continuações de páginas.
 
 Seu objetivo principal é:
 1. Identificar o nome do supermercado com precisão. Se não houver, coloque "Supermercado Desconhecido".
@@ -431,7 +431,7 @@ Seu objetivo principal é:
 3. Extrair cada item comprado com nome decodificado, preço unitário, quantidade e total.
 4. Categorizar cada item em: "Frutas e Vegetais" | "Laticínios" | "Carnes e Peixes" | "Padaria e Grãos" | "Bebidas" | "Ultraprocessados e Doces" | "Higiene e Limpeza" | "Outros"
 5. Determinar se o item é SAUDÁVEL (isHealthy: true) ou NÃO SAUDÁVEL.
-6. Para cada item NÃO SAUDÁVEL forneça:
+6. Para cada item NÃO SAUDÁVEL fornece:
    - "unhealthyReason": Explicação clara de por que faz mal.
    - "healthyReplacement": { "name", "priceEstimate" (número), "nutritionBenefit" }
 7. Calcule healthScore (0.0 a 10.0) e healthFeedback detalhado.
@@ -450,7 +450,7 @@ Retorne EXCLUSIVAMENTE o objeto JSON válido (sem blocos de código markdown) co
 
   const response = await ai.models.generateContent({
     model: model,
-    contents: [imagePart, { text: promptString }],
+    contents: [...imageParts, { text: promptString }],
     config: { responseMimeType: "application/json", temperature: 0.2 }
   });
 
@@ -461,7 +461,10 @@ Retorne EXCLUSIVAMENTE o objeto JSON válido (sem blocos de código markdown) co
 // ─────────────────────────────────────────────
 //  OpenAI — Vision & Chat analysis
 // ─────────────────────────────────────────────
-async function analyzeWithOpenAI(imageBase64: string | null, mimeType: string | null, textContent: string | null): Promise<any> {
+async function analyzeWithOpenAI(
+  images: Array<{ imageBase64: string; mimeType: string }> | null,
+  textContent: string | null
+): Promise<any> {
   const settings = getAllSettings();
   const apiKey = settings.openai_key || process.env.OPENAI_API_KEY;
   if (!apiKey) {
@@ -473,7 +476,7 @@ async function analyzeWithOpenAI(imageBase64: string | null, mimeType: string | 
   
   const systemPrompt = `Você é um nutricionista e analista de compras de supermercado. Analise os dados do cupom fiscal fornecido e retorne um JSON estruturado com avaliação de saúde dos produtos.`;
   
-  const promptText = `Analise este cupom fiscal de supermercado e extraia de forma estruturada os dados em formato JSON em português do Brasil.
+  const promptText = `Analise este cupom fiscal de supermercado e extraia de forma estruturada os dados em formato JSON em português do Brasil. Se o cupom estiver dividido em múltiplas imagens, consolide todos os itens encontrados em uma única lista sem duplicar itens.
 Use a data atual ${today} se nenhuma data for identificada no cupom.
 Retorne EXCLUSIVAMENTE o objeto JSON correspondente (sem markdown, sem blocos de código) no formato:
 {
@@ -505,18 +508,19 @@ Retorne EXCLUSIVAMENTE o objeto JSON correspondente (sem markdown, sem blocos de
     { role: "system", content: systemPrompt }
   ];
 
-  if (imageBase64) {
+  if (images && images.length > 0) {
+    const content: any[] = [{ type: "text", text: promptText }];
+    images.forEach(img => {
+      content.push({
+        type: "image_url",
+        image_url: {
+          url: `data:${img.mimeType || "image/jpeg"};base64,${img.imageBase64}`
+        }
+      });
+    });
     messages.push({
       role: "user",
-      content: [
-        { type: "text", text: promptText },
-        {
-          type: "image_url",
-          image_url: {
-            url: `data:${mimeType || "image/jpeg"};base64,${imageBase64}`
-          }
-        }
-      ]
+      content: content
     });
   } else {
     messages.push({
@@ -551,7 +555,10 @@ Retorne EXCLUSIVAMENTE o objeto JSON correspondente (sem markdown, sem blocos de
 // ─────────────────────────────────────────────
 //  Anthropic — Vision & Chat analysis
 // ─────────────────────────────────────────────
-async function analyzeWithAnthropic(imageBase64: string | null, mimeType: string | null, textContent: string | null): Promise<any> {
+async function analyzeWithAnthropic(
+  images: Array<{ imageBase64: string; mimeType: string }> | null,
+  textContent: string | null
+): Promise<any> {
   const settings = getAllSettings();
   const apiKey = settings.anthropic_key || process.env.ANTHROPIC_API_KEY;
   if (!apiKey) {
@@ -563,7 +570,7 @@ async function analyzeWithAnthropic(imageBase64: string | null, mimeType: string
   
   const systemPrompt = `Você é um nutricionista e analista de compras de supermercado. Analise os dados do cupom fiscal fornecido e retorne um JSON estruturado com avaliação de saúde dos produtos.`;
   
-  const promptText = `Analise este cupom fiscal de supermercado e extraia de forma estruturada os dados em formato JSON em português do Brasil.
+  const promptText = `Analise este cupom fiscal de supermercado e extraia de forma estruturada os dados em formato JSON em português do Brasil. Se o cupom estiver dividido em múltiplas imagens, consolide todos os itens encontrados em uma única lista sem duplicar itens.
 Use a data atual ${today} se nenhuma data for identificada no cupom.
 Retorne EXCLUSIVAMENTE o objeto JSON correspondente (sem markdown, sem blocos de código) no formato:
 {
@@ -593,14 +600,16 @@ Retorne EXCLUSIVAMENTE o objeto JSON correspondente (sem markdown, sem blocos de
 
   const content: any[] = [];
   
-  if (imageBase64) {
-    content.push({
-      type: "image",
-      source: {
-        type: "base64",
-        media_type: mimeType || "image/jpeg",
-        data: imageBase64
-      }
+  if (images && images.length > 0) {
+    images.forEach(img => {
+      content.push({
+        type: "image",
+        source: {
+          type: "base64",
+          media_type: img.mimeType || "image/jpeg",
+          data: img.imageBase64
+        }
+      });
     });
     content.push({
       type: "text",
@@ -643,11 +652,18 @@ Retorne EXCLUSIVAMENTE o objeto JSON correspondente (sem markdown, sem blocos de
 // ─────────────────────────────────────────────
 app.post("/api/analyze-receipt", async (req, res) => {
   try {
-    const { imageBase64, mimeType, provider, textContent } = req.body;
+    const { imageBase64, mimeType, images, provider, textContent } = req.body;
 
     const settings = getAllSettings();
     const selectedProvider = provider || settings.active_provider || process.env.LLM_PROVIDER || "gemini";
     console.log(`Analyzing receipt with provider: ${selectedProvider}`);
+
+    let imagesArray: Array<{ imageBase64: string; mimeType: string }> = [];
+    if (images && Array.isArray(images)) {
+      imagesArray = images;
+    } else if (imageBase64) {
+      imagesArray = [{ imageBase64, mimeType: mimeType || "image/jpeg" }];
+    }
 
     let parsedJson: any;
 
@@ -660,17 +676,17 @@ app.post("/api/analyze-receipt", async (req, res) => {
       parsedJson = await analyzeWithLMStudio(textContent);
 
     } else if (selectedProvider === "openai") {
-      parsedJson = await analyzeWithOpenAI(imageBase64, mimeType, textContent);
+      parsedJson = await analyzeWithOpenAI(imagesArray.length > 0 ? imagesArray : null, textContent);
 
     } else if (selectedProvider === "anthropic") {
-      parsedJson = await analyzeWithAnthropic(imageBase64, mimeType, textContent);
+      parsedJson = await analyzeWithAnthropic(imagesArray.length > 0 ? imagesArray : null, textContent);
 
     } else {
       // Gemini (default)
-      if (!imageBase64) {
+      if (imagesArray.length === 0) {
         return res.status(400).json({ error: "Nenhuma imagem de comprovante fornecida para o Gemini." });
       }
-      parsedJson = await analyzeWithGemini(imageBase64, mimeType);
+      parsedJson = await analyzeWithGemini(imagesArray);
     }
 
     // Ensure all items have IDs
@@ -687,6 +703,224 @@ app.post("/api/analyze-receipt", async (req, res) => {
     console.error("Error analyzing receipt:", error);
     res.status(500).json({
       error: "Ocorreu um erro ao processar o cupom com a IA.",
+      details: error.message
+    });
+  }
+});
+
+// ─────────────────────────────────────────────
+//  Spreadsheet Parsing Helper Functions
+// ─────────────────────────────────────────────
+function parseSpreadsheetRows(rows: any[][]): any[] {
+  if (rows.length === 0) return [];
+
+  let headerIndex = -1;
+  let nameCol = -1;
+  let priceCol = -1;
+  let quantityCol = -1;
+  let totalCol = -1;
+  let categoryCol = -1;
+
+  // Search headers in the first 5 rows
+  for (let r = 0; r < Math.min(rows.length, 5); r++) {
+    const row = rows[r];
+    if (!row || !Array.isArray(row)) continue;
+
+    for (let c = 0; c < row.length; c++) {
+      const cell = String(row[c] || "").toLowerCase().trim();
+      if (!cell) continue;
+
+      if (nameCol === -1 && (cell.includes("produto") || cell.includes("nome") || cell.includes("descri") || cell.includes("item") || cell.includes("product") || cell.includes("name") || cell.includes("description"))) {
+        nameCol = c;
+      }
+      if (priceCol === -1 && (cell.includes("preço") || cell.includes("preco") || cell.includes("valor") || cell.includes("price") || cell.includes("val") || cell.includes("unit"))) {
+        if (!cell.includes("total")) {
+          priceCol = c;
+        }
+      }
+      if (quantityCol === -1 && (cell.includes("quant") || cell.includes("qtd") || cell.includes("quantity") || cell.includes("qty") || cell.includes("unidade") || cell.includes("und"))) {
+        quantityCol = c;
+      }
+      if (totalCol === -1 && (cell.includes("total") || cell.includes("subtotal") || cell.includes("valor total"))) {
+        totalCol = c;
+      }
+      if (categoryCol === -1 && (cell.includes("categor") || cell.includes("category") || cell.includes("grupo"))) {
+        categoryCol = c;
+      }
+    }
+
+    if (nameCol !== -1) {
+      headerIndex = r;
+      break;
+    }
+  }
+
+  // Fallback if no headers found
+  if (nameCol === -1) {
+    nameCol = 0;
+    priceCol = 1;
+    quantityCol = 2;
+    // Guess based on first row
+    const testRow = rows[0];
+    if (testRow && testRow.length > 0) {
+      for (let c = 0; c < testRow.length; c++) {
+        const val = testRow[c];
+        const num = parseFloat(String(val).replace(/[^0-9.,-]/g, "").replace(",", "."));
+        if (!isNaN(num)) {
+          if (priceCol === -1) priceCol = c;
+          else if (quantityCol === -1) quantityCol = c;
+        } else {
+          if (nameCol === -1) nameCol = c;
+        }
+      }
+    }
+    headerIndex = -1;
+  }
+
+  const items: any[] = [];
+  const startRow = headerIndex + 1;
+
+  for (let r = startRow; r < rows.length; r++) {
+    const row = rows[r];
+    if (!row || row.length === 0) continue;
+
+    const name = String(row[nameCol] || "").trim();
+    if (!name || name.toLowerCase() === "total" || name.toLowerCase() === "subtotal") continue;
+
+    const parseNumber = (val: any, defaultVal: number): number => {
+      if (val === undefined || val === null || val === "") return defaultVal;
+      const cleaned = String(val)
+        .replace("R$", "")
+        .replace(/\s/g, "")
+        .replace(/\.(?=[^.]*,\d)/g, "") // remove thousands separator dot if comma decimal exists
+        .replace(",", ".");
+      const num = parseFloat(cleaned);
+      return isNaN(num) ? defaultVal : num;
+    };
+
+    const quantity = parseNumber(row[quantityCol], 1);
+    let price = parseNumber(row[priceCol], 0);
+    let total = totalCol !== -1 ? parseNumber(row[totalCol], 0) : 0;
+
+    if (total === 0 && price !== 0) {
+      total = Number((price * quantity).toFixed(2));
+    } else if (price === 0 && total !== 0) {
+      price = Number((total / quantity).toFixed(2));
+    }
+
+    const rawCategory = categoryCol !== -1 ? String(row[categoryCol] || "").trim() : "";
+    let category = "Outros";
+    const validCategories = [
+      "Frutas e Vegetais", "Laticínios", "Carnes e Peixes", 
+      "Padaria e Grãos", "Bebidas", "Ultraprocessados e Doces", 
+      "Higiene e Limpeza", "Outros"
+    ];
+    
+    if (rawCategory) {
+      const match = validCategories.find(c => c.toLowerCase() === rawCategory.toLowerCase() || rawCategory.toLowerCase().includes(c.toLowerCase()));
+      if (match) category = match;
+    }
+
+    items.push({
+      name,
+      price,
+      quantity,
+      total,
+      category,
+      isHealthy: true
+    });
+  }
+
+  return items;
+}
+
+function parseCSVContent(text: string): any[] {
+  const lines = text.split(/\r?\n/).map(line => line.trim()).filter(line => line.length > 0);
+  if (lines.length === 0) return [];
+
+  const firstLine = lines[0];
+  let delimiter = ",";
+  const counts = {
+    ",": (firstLine.match(/,/g) || []).length,
+    ";": (firstLine.match(/;/g) || []).length,
+    "\t": (firstLine.match(/\t/g) || []).length
+  };
+  if (counts[";"] > counts[","] && counts[";"] > counts["\t"]) {
+    delimiter = ";";
+  } else if (counts["\t"] > counts[","] && counts["\t"] > counts[";"]) {
+    delimiter = "\t";
+  }
+
+  const parseCSVLine = (line: string, delim: string): string[] => {
+    const result: string[] = [];
+    let current = "";
+    let inQuotes = false;
+    for (let i = 0; i < line.length; i++) {
+      const char = line[i];
+      if (char === '"') {
+        inQuotes = !inQuotes;
+      } else if (char === delim && !inQuotes) {
+        result.push(current.trim());
+        current = "";
+      } else {
+        current += char;
+      }
+    }
+    result.push(current.trim());
+    return result.map(s => s.replace(/^"|"$/g, "").trim());
+  };
+
+  const rows = lines.map(line => parseCSVLine(line, delimiter));
+  return parseSpreadsheetRows(rows);
+}
+
+// ─────────────────────────────────────────────
+//  API Route — Import Spreadsheet
+// ─────────────────────────────────────────────
+app.post("/api/import-spreadsheet", async (req, res) => {
+  try {
+    const { fileBase64, filename } = req.body;
+    if (!fileBase64) {
+      return res.status(400).json({ error: "Nenhum arquivo de planilha enviado." });
+    }
+
+    const buffer = Buffer.from(fileBase64, "base64");
+    let items: any[] = [];
+    
+    const isCsv = filename && filename.toLowerCase().endsWith(".csv");
+
+    if (isCsv) {
+      const text = buffer.toString("utf-8");
+      items = parseCSVContent(text);
+    } else {
+      const XLSX = await import("xlsx");
+      const workbook = XLSX.read(buffer, { type: "buffer" });
+      const sheetName = workbook.SheetNames[0];
+      const sheet = workbook.Sheets[sheetName];
+      const jsonRows = XLSX.utils.sheet_to_json(sheet, { header: 1 }) as any[][];
+      items = parseSpreadsheetRows(jsonRows);
+    }
+
+    const totalAmount = Number(items.reduce((sum, item) => sum + item.total, 0).toFixed(2));
+    const receipt = {
+      id: `imported-${Date.now()}`,
+      supermarketName: filename ? filename.replace(/\.[^/.]+$/, "") : "Planilha Importada",
+      date: new Date().toISOString().split("T")[0],
+      totalAmount,
+      totalDiscount: 0,
+      healthScore: 10.0,
+      healthFeedback: "Itens importados de planilha. Revise as categorias e selecione quais itens devem ser evitados para atualizar o Score Nutricional.",
+      items: items.map((item, idx) => ({
+        id: `extracted-${Date.now()}-${idx}`,
+        ...item
+      }))
+    };
+
+    res.json(receipt);
+  } catch (error: any) {
+    console.error("Error importing spreadsheet:", error);
+    res.status(500).json({
+      error: "Ocorreu um erro ao importar e analisar a planilha.",
       details: error.message
     });
   }

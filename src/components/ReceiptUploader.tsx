@@ -1,5 +1,5 @@
 import React, { useState, useRef, useEffect } from "react";
-import { Upload, FileText, Check, AlertCircle, Loader2, Calendar, ShoppingBag, Percent, HeartPulse, Trash2, Plus, Cpu, Cloud, AlignLeft, Sparkles } from "lucide-react";
+import { Upload, FileText, Check, AlertCircle, Loader2, Calendar, ShoppingBag, Percent, HeartPulse, Trash2, Plus, Cpu, Cloud, AlignLeft, Sparkles, X } from "lucide-react";
 import { Receipt, Product } from "../types";
 
 interface ReceiptUploaderProps {
@@ -7,6 +7,12 @@ interface ReceiptUploaderProps {
 }
 
 type AIProvider = "gemini" | "lmstudio" | "openai" | "anthropic";
+
+interface QueuedImage {
+  id: string;
+  file: File;
+  previewUrl: string;
+}
 
 export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps) {
   const [dragActive, setDragActive] = useState(false);
@@ -18,6 +24,9 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
   const [hasGeminiKey, setHasGeminiKey] = useState(true);
   const [hasOpenaiKey, setHasOpenaiKey] = useState(false);
   const [hasAnthropicKey, setHasAnthropicKey] = useState(false);
+
+  // Queue of images loaded by user for analysis
+  const [queuedImages, setQueuedImages] = useState<QueuedImage[]>([]);
 
   // Scanned draft receipt to let user verify before commit
   const [draft, setDraft] = useState<Receipt | null>(null);
@@ -45,6 +54,13 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
     return () => window.removeEventListener("settings-updated", handleUpdate);
   }, []);
 
+  // Revoke previews on unmount
+  useEffect(() => {
+    return () => {
+      queuedImages.forEach(img => URL.revokeObjectURL(img.previewUrl));
+    };
+  }, [queuedImages]);
+
   const handleDrag = (e: React.DragEvent) => {
     e.preventDefault();
     e.stopPropagation();
@@ -59,23 +75,70 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
     e.preventDefault();
     e.stopPropagation();
     setDragActive(false);
-    if (e.dataTransfer.files && e.dataTransfer.files[0]) {
-      processFile(e.dataTransfer.files[0]);
+    if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+      handleFiles(e.dataTransfer.files);
     }
   };
 
   const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
-    if (e.target.files && e.target.files[0]) {
-      processFile(e.target.files[0]);
+    if (e.target.files && e.target.files.length > 0) {
+      handleFiles(e.target.files);
     }
   };
 
-  // ── Vision-based analysis (Gemini, OpenAI, Anthropic) ──────────────────────
-  const processFile = async (file: File) => {
-    if (!file.type.startsWith("image/")) {
-      setError("Apenas arquivos de imagem são suportados para escaneamento de cupom.");
-      return;
+  const handleFiles = (files: FileList) => {
+    const images: File[] = [];
+    let spreadsheet: File | null = null;
+
+    for (let i = 0; i < files.length; i++) {
+      const file = files[i];
+      const extension = file.name.split('.').pop()?.toLowerCase();
+      
+      if (file.type.startsWith("image/") || ["jpg", "jpeg", "png", "webp"].includes(extension || "")) {
+        images.push(file);
+      } else if (["csv", "xlsx", "xls"].includes(extension || "") || file.type === "text/csv" || file.type.includes("sheet") || file.type.includes("excel")) {
+        spreadsheet = file;
+      }
     }
+
+    if (spreadsheet) {
+      // Clear images queue if any, and process spreadsheet directly
+      setQueuedImages(prev => {
+        prev.forEach(img => URL.revokeObjectURL(img.previewUrl));
+        return [];
+      });
+      processSpreadsheet(spreadsheet);
+    } else if (images.length > 0) {
+      // Add images to queue
+      const newQueued: QueuedImage[] = images.map(img => ({
+        id: `${img.name}-${Date.now()}-${Math.random()}`,
+        file: img,
+        previewUrl: URL.createObjectURL(img)
+      }));
+      setQueuedImages(prev => [...prev, ...newQueued]);
+    }
+  };
+
+  const removeQueuedImage = (id: string) => {
+    setQueuedImages(prev => {
+      const target = prev.find(img => img.id === id);
+      if (target) {
+        URL.revokeObjectURL(target.previewUrl);
+      }
+      return prev.filter(img => img.id !== id);
+    });
+  };
+
+  const clearQueue = () => {
+    setQueuedImages(prev => {
+      prev.forEach(img => URL.revokeObjectURL(img.previewUrl));
+      return [];
+    });
+  };
+
+  // ── Vision-based analysis (Gemini, OpenAI, Anthropic) ──────────────────────
+  const processImages = async (imagesToProcess: QueuedImage[]) => {
+    if (imagesToProcess.length === 0) return;
 
     setLoading(true);
     setError(null);
@@ -88,25 +151,31 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
     };
 
     try {
-      setLoadingStep("Lendo arquivo de imagem...");
-      const reader = new FileReader();
+      setLoadingStep(`Lendo ${imagesToProcess.length} imagem(ns)...`);
 
-      const fileLoadPromise = new Promise<string>((resolve, reject) => {
-        reader.onload = () => resolve(reader.result as string);
-        reader.onerror = () => reject(new Error("Erro ao ler arquivo local."));
-        reader.readAsDataURL(file);
-      });
+      const readImagePromise = (img: QueuedImage) => {
+        return new Promise<{ imageBase64: string; mimeType: string }>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const base64Url = reader.result as string;
+            resolve({
+              imageBase64: base64Url.split(",")[1],
+              mimeType: img.file.type
+            });
+          };
+          reader.onerror = () => reject(new Error(`Erro ao ler imagem: ${img.file.name}`));
+          reader.readAsDataURL(img.file);
+        });
+      };
 
-      const base64Url = await fileLoadPromise;
-      const base64Data = base64Url.split(",")[1];
-      const mimeType = file.type;
+      const parsedImages = await Promise.all(imagesToProcess.map(img => readImagePromise(img)));
 
       setLoadingStep(`Conectando com ${providerNames[provider] || "IA"}...`);
 
       const response = await fetch("/api/analyze-receipt", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ imageBase64: base64Data, mimeType, provider }),
+        body: JSON.stringify({ images: parsedImages, provider }),
       });
 
       if (!response.ok) {
@@ -126,9 +195,51 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
           id: `item-${uniqueId}-${idx}`
         }))
       });
+
+      clearQueue();
     } catch (err: any) {
       console.error(err);
       setError(err.message || "Erro inesperado ao analisar comprovante fiscal.");
+    } finally {
+      setLoading(false);
+      setLoadingStep("");
+    }
+  };
+
+  // ── Spreadsheet parsing (CSV, XLSX, XLS) ───────────────────────────────────
+  const processSpreadsheet = async (file: File) => {
+    setLoading(true);
+    setError(null);
+    setDraft(null);
+    setLoadingStep("Processando planilha...");
+
+    try {
+      const reader = new FileReader();
+      const fileLoadPromise = new Promise<string>((resolve, reject) => {
+        reader.onload = () => resolve(reader.result as string);
+        reader.onerror = () => reject(new Error("Erro ao ler arquivo de planilha."));
+        reader.readAsDataURL(file);
+      });
+
+      const base64Url = await fileLoadPromise;
+      const base64Data = base64Url.split(",")[1];
+
+      const response = await fetch("/api/import-spreadsheet", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ fileBase64: base64Data, filename: file.name }),
+      });
+
+      if (!response.ok) {
+        const errorData = await response.json().catch(() => ({}));
+        throw new Error(errorData.error || "Falha ao importar planilha.");
+      }
+
+      const result = await response.json();
+      setDraft(result);
+    } catch (err: any) {
+      console.error(err);
+      setError(err.message || "Erro ao processar planilha.");
     } finally {
       setLoading(false);
       setLoadingStep("");
@@ -391,41 +502,116 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
 
       {/* ── Drag and Drop Zone (Vision Providers) ─────────────────────────── */}
       {isVisionProvider && !draft && !loading && (
-        <div
-          id="dropzone"
-          onDragEnter={handleDrag}
-          onDragOver={handleDrag}
-          onDragLeave={handleDrag}
-          onDrop={handleDrop}
-          onClick={() => fileInputRef.current?.click()}
-          className={`border-2 border-dashed rounded-xl p-8 text-center cursor-pointer transition-all duration-200
-            ${dragActive
-              ? "border-emerald-500 bg-emerald-50/55"
-              : "border-slate-200 hover:border-emerald-500 hover:bg-slate-50/30"
-            }`}
-        >
-          <input
-            ref={fileInputRef}
-            type="file"
-            className="hidden"
-            accept="image/*"
-            onChange={handleFileInput}
-          />
-          <div className="flex flex-col items-center justify-center space-y-3">
-            <div className="p-3 bg-[#F8FAFC] text-slate-500 rounded-full border border-slate-100">
-              <Upload className="h-6 w-6 text-emerald-600" />
-            </div>
-            <div>
-              <p className="text-xs font-semibold text-slate-700">Arrastar comprovante aqui ou procurar arquivos</p>
-              <p className="text-[10px] text-slate-400 mt-1">Suporta JPG, PNG, WEBP (fotos do cupom)</p>
-            </div>
+        <div className="space-y-4">
+          <div
+            id="dropzone"
+            onDragEnter={handleDrag}
+            onDragOver={handleDrag}
+            onDragLeave={handleDrag}
+            onDrop={handleDrop}
+            onClick={() => queuedImages.length === 0 && fileInputRef.current?.click()}
+            className={`border-2 border-dashed rounded-xl p-6 text-center transition-all duration-200
+              ${dragActive
+                ? "border-emerald-500 bg-emerald-50/55"
+                : queuedImages.length > 0 
+                  ? "border-slate-200 bg-slate-50/20" 
+                  : "border-slate-200 hover:border-emerald-500 hover:bg-slate-50/30 cursor-pointer"
+              }`}
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              className="hidden"
+              accept="image/*, .csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel"
+              multiple={true}
+              onChange={handleFileInput}
+            />
+
+            {queuedImages.length === 0 ? (
+              <div className="flex flex-col items-center justify-center space-y-3">
+                <div className="p-3 bg-[#F8FAFC] text-slate-500 rounded-full border border-slate-100">
+                  <Upload className="h-6 w-6 text-emerald-600" />
+                </div>
+                <div>
+                  <p className="text-xs font-semibold text-slate-700">Arrastar comprovante(s) ou planilha aqui</p>
+                  <p className="text-[10px] text-slate-400 mt-1">Suporta JPG, PNG, WEBP (imagens) ou CSV, XLSX, XLS (planilhas)</p>
+                </div>
+              </div>
+            ) : (
+              <div className="space-y-4" onClick={(e) => e.stopPropagation()}>
+                <div className="flex items-center justify-between border-b border-slate-100 pb-2 mb-2">
+                  <span className="text-[11px] font-bold text-slate-500 uppercase tracking-wider">
+                    Fila de Imagens ({queuedImages.length})
+                  </span>
+                  <button
+                    type="button"
+                    onClick={clearQueue}
+                    className="text-[10px] font-bold text-rose-600 hover:text-rose-700 transition cursor-pointer"
+                  >
+                    Limpar Fila
+                  </button>
+                </div>
+
+                {/* Grid of thumbnails */}
+                <div className="grid grid-cols-3 sm:grid-cols-4 md:grid-cols-6 gap-3">
+                  {queuedImages.map((img, idx) => (
+                    <div key={img.id} className="relative group aspect-square bg-slate-100 rounded-lg overflow-hidden border border-slate-200 shadow-sm">
+                      <img 
+                        src={img.previewUrl} 
+                        alt={`Preview ${idx + 1}`} 
+                        className="w-full h-full object-cover"
+                      />
+                      <div className="absolute inset-0 bg-slate-900/40 opacity-0 group-hover:opacity-100 transition flex items-center justify-center">
+                        <span className="text-[9px] text-white font-bold px-1.5 py-0.5 bg-black/60 rounded">
+                          Parte {idx + 1}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => removeQueuedImage(img.id)}
+                        className="absolute -top-1 -right-1 bg-rose-500 text-white rounded-full p-0.5 shadow-md hover:bg-rose-600 transition cursor-pointer"
+                        title="Remover imagem"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  ))}
+
+                  {/* Add more card */}
+                  <button
+                    type="button"
+                    onClick={() => fileInputRef.current?.click()}
+                    className="flex flex-col items-center justify-center aspect-square border-2 border-dashed border-slate-200 hover:border-emerald-500 hover:bg-emerald-50/10 rounded-lg text-slate-400 hover:text-emerald-600 transition cursor-pointer"
+                  >
+                    <Plus className="h-5 w-5 mb-1" />
+                    <span className="text-[9px] font-bold">Adicionar</span>
+                  </button>
+                </div>
+
+                {/* Action button */}
+                <div className="pt-2">
+                  <button
+                    type="button"
+                    onClick={() => processImages(queuedImages)}
+                    className="w-full flex items-center justify-center gap-2 px-5 py-2.5 rounded-xl
+                      bg-emerald-600 text-white text-xs font-bold hover:bg-emerald-700 transition shadow-sm cursor-pointer animate-pulse"
+                  >
+                    <Cpu className="h-4 w-4" />
+                    Analisar {queuedImages.length} Imagem(ns) Combinadas
+                  </button>
+                  <p className="text-[9px] text-slate-400 mt-2 text-center">
+                    A IA irá consolidar e extrair todos os itens das {queuedImages.length} partes informadas.
+                  </p>
+                </div>
+              </div>
+            )}
           </div>
         </div>
       )}
 
       {/* ── Text Input Zone (LM Studio / Local) ───────────────────────────── */}
       {provider === "lmstudio" && !draft && !loading && (
-        <div id="lmstudio-text-zone" className="space-y-3">
+        <div id="lmstudio-text-zone" className="space-y-4">
           <div>
             <label className="flex items-center gap-2 text-[10px] font-bold text-slate-500 uppercase tracking-wider mb-2">
               <AlignLeft className="h-3.5 w-3.5" />
@@ -435,7 +621,7 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
               id="cupom-text-input"
               value={textContent}
               onChange={(e) => setTextContent(e.target.value)}
-              rows={10}
+              rows={8}
               placeholder={`Cole aqui o conteúdo do cupom fiscal...\n\nExemplo:\nPÃO DE AÇÚCAR\nData: 23/06/2026\n\nBANANA PRATA KG    1,5 kg   R$ 7,90   R$ 11,85\nFILE PEITO FRANGO  1 un     R$ 24,90  R$ 24,90\nREFRIG COCA ZERO   2 un     R$ 9,90   R$ 19,80\n\nTOTAL: R$ 56,55`}
               className="w-full p-3 text-xs font-mono text-slate-700 bg-slate-50 border border-slate-200 rounded-xl
                 focus:outline-none focus:ring-2 focus:ring-violet-400 focus:border-violet-400
@@ -448,13 +634,36 @@ export default function ReceiptUploader({ onReceiptAdded }: ReceiptUploaderProps
             onClick={processTextWithLMStudio}
             disabled={textContent.trim().length < 10}
             className="w-full flex items-center justify-center gap-2 px-5 py-3 rounded-xl
-              bg-violet-600 text-white text-sm font-bold
+              bg-violet-600 text-white text-xs font-bold
               hover:bg-violet-700 transition shadow-sm cursor-pointer
               disabled:opacity-40 disabled:cursor-not-allowed"
           >
             <Cpu className="h-4 w-4" />
             Analisar com LM Studio Local
           </button>
+
+          <div className="relative flex py-2 items-center">
+            <div className="flex-grow border-t border-slate-200"></div>
+            <span className="flex-shrink mx-4 text-[10px] text-slate-400 font-bold uppercase tracking-wider">OU</span>
+            <div className="flex-grow border-t border-slate-200"></div>
+          </div>
+
+          <div 
+            onClick={() => fileInputRef.current?.click()}
+            className="border-2 border-dashed border-slate-250 hover:border-violet-500 hover:bg-slate-50/40 rounded-xl p-6 text-center cursor-pointer transition-all duration-200"
+          >
+            <input
+              ref={fileInputRef}
+              type="file"
+              className="hidden"
+              accept="image/*, .csv, application/vnd.openxmlformats-officedocument.spreadsheetml.sheet, application/vnd.ms-excel"
+              multiple={true}
+              onChange={handleFileInput}
+            />
+            <Upload className="h-5 w-5 text-violet-500 mx-auto mb-2" />
+            <p className="text-xs font-semibold text-slate-700">Importar arquivo de planilha</p>
+            <p className="text-[10px] text-slate-400 mt-1">Suporta CSV, XLSX ou XLS</p>
+          </div>
         </div>
       )}
 
